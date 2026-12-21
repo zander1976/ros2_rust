@@ -715,4 +715,104 @@ mod tests {
         assert_eq!(expected_qos.reliability, qos.reliability);
         assert_eq!(qos.reliability, QoSReliabilityPolicy::BestEffort);
     }
+
+    /// Publish 50 messages, one every 2 ms, to a subscription that keeps only the
+    /// last message and whose callback takes 20 ms, and return the values the
+    /// callback saw. `subscribe` makes the subscription, with the callback it is
+    /// given; what it returns is kept until the end.
+    fn deliveries_to_a_slow_keep_last_1_subscription<Keep>(
+        topic: &str,
+        subscribe: impl FnOnce(
+            &Node,
+            &str,
+            Arc<dyn Fn(msg::BasicTypes) + Send + Sync>,
+        ) -> Result<Keep, RclrsError>,
+    ) -> Result<Vec<i32>, RclrsError> {
+        use crate::{Context, CreateBasicExecutor, RclrsErrorFilter, SpinOptions};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("{topic}_node"))?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let _keep = subscribe(&node, topic, {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |m: msg::BasicTypes| {
+                std::thread::sleep(Duration::from_millis(20));
+                seen.lock().unwrap().push(m.int32_value);
+            })
+        })?;
+        let publisher = node.create_publisher::<msg::BasicTypes>(
+            topic.qos(QoSProfile::default().reliable().keep_last(100)),
+        )?;
+
+        let talker = std::thread::spawn(move || {
+            let start = Instant::now();
+            while publisher.get_subscription_count().unwrap() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5), "no subscriber");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Let the reader settle before the burst.
+            std::thread::sleep(Duration::from_millis(100));
+            for i in 0..50 {
+                let m = msg::BasicTypes {
+                    int32_value: i,
+                    ..Default::default()
+                };
+                publisher.publish(m).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        // Long enough for all 50 callbacks of 20 ms each, and then some.
+        executor
+            .spin(SpinOptions::default().timeout(Duration::from_secs(3)))
+            .timeout_ok()
+            .first_error()?;
+        talker.join().unwrap();
+        let seen = seen.lock().unwrap().clone();
+        Ok(seen)
+    }
+
+    /// ros2-rust issue 725: with keep_last(1) a callback slower than the
+    /// publisher should get the newest message each time it runs, as in rclcpp:
+    /// a few calls, ending with the last message. A node-scoped subscription
+    /// takes every message as soon as it arrives and queues all 50 callbacks.
+    #[test]
+    fn node_subscription_keep_last_1_with_a_slow_callback_skips_to_the_newest(
+    ) -> Result<(), RclrsError> {
+        let seen = deliveries_to_a_slow_keep_last_1_subscription(
+            "issue_725_node_scoped",
+            |node, topic, callback| {
+                node.create_subscription::<msg::BasicTypes, _>(
+                    topic.qos(QoSProfile::default().reliable().keep_last(1)),
+                    move |m: msg::BasicTypes| callback(m),
+                )
+            },
+        )?;
+        assert_eq!(seen.last(), Some(&49), "{seen:?}");
+        assert!(seen.len() < 50, "every message was delivered: {seen:?}");
+        Ok(())
+    }
+
+    /// The same with a Worker's subscription, whose callback runs on the wait
+    /// set's own thread right after the take: it already skips to the newest.
+    #[test]
+    fn worker_subscription_keep_last_1_with_a_slow_callback_skips_to_the_newest(
+    ) -> Result<(), RclrsError> {
+        let seen = deliveries_to_a_slow_keep_last_1_subscription(
+            "issue_725_worker_scoped",
+            |node, topic, callback| {
+                let worker = node.create_worker::<()>(());
+                let subscription = worker.create_subscription::<msg::BasicTypes, _>(
+                    topic.qos(QoSProfile::default().reliable().keep_last(1)),
+                    move |_: &mut (), m: msg::BasicTypes| callback(m),
+                )?;
+                Ok((worker, subscription))
+            },
+        )?;
+        assert_eq!(seen.last(), Some(&49), "{seen:?}");
+        assert!(seen.len() < 50, "every message was delivered: {seen:?}");
+        Ok(())
+    }
 }
