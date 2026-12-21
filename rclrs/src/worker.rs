@@ -834,4 +834,42 @@ mod tests {
         assert_eq!(payload.subscription_count, 1);
         assert_eq!(payload.service_count, 1);
     }
+
+    /// Issue #613: a panic in a Worker's callback should not go unnoticed. The
+    /// Worker's wait set runs on its own thread; when its callback panics, that
+    /// thread ends and the executor only logs "WaitSetRunner unexpectedly
+    /// dropped". The spin goes on without the Worker until its timeout, and
+    /// reports nothing but that timeout.
+    #[test]
+    fn a_panic_in_a_worker_callback_ends_the_spin_with_an_error() {
+        use std::time::Instant;
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("issue_613_node").unwrap();
+        let worker = node.create_worker::<()>(());
+        let _timer = worker
+            .create_timer_repeating(Duration::from_millis(10), |_: &mut ()| {
+                panic!("a Worker's timer callback panics");
+            })
+            .unwrap();
+
+        let start = Instant::now();
+        let errors = executor.spin(SpinOptions::default().timeout(Duration::from_secs(2)));
+        let elapsed = start.elapsed();
+
+        let timeout = |e: &RclrsError| {
+            matches!(
+                e,
+                RclrsError::RclError {
+                    code: RclReturnCode::Timeout,
+                    ..
+                }
+            )
+        };
+        assert!(
+            errors.iter().any(|e| !timeout(e)),
+            "the spin ended after {elapsed:?} with only {errors:?}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
 }
