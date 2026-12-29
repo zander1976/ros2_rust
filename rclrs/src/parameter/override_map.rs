@@ -359,7 +359,6 @@ mod tests {
         );
         let names: Vec<_> = map.keys().map(String::as_str).collect();
         assert_eq!(names, ["a", "b", "c", "d", "e"]);
-
     }
 
     #[test]
