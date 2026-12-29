@@ -28,10 +28,6 @@ pub struct WaitSetRunner {
     activity_listeners: Arc<Mutex<Vec<WeakActivityListener>>>,
     guard_condition: Arc<GuardCondition>,
     payload: Box<dyn Any + Send>,
-    /// Shared with the channel that sends work to this runner. While the channel lives, there are
-    /// two strong references.
-    in_use: Arc<()>,
-    retired: bool,
 }
 
 /// These are the conditions used by the [`WaitSetRunner`] to determine when it
@@ -73,8 +69,6 @@ impl WaitSetRunner {
             activity_listeners: Arc::default(),
             guard_condition: worker_options.guard_condition,
             payload: worker_options.payload,
-            in_use: Arc::new(()),
-            retired: false,
         }
     }
 
@@ -130,18 +124,6 @@ impl WaitSetRunner {
         promise
     }
 
-    /// Get the token that says work can still be sent to this runner. Whoever can send work keeps
-    /// it, and triggers the guard condition after dropping it.
-    pub(crate) fn in_use(&self) -> Arc<()> {
-        Arc::clone(&self.in_use)
-    }
-
-    /// True once this runner has stopped because no work can ever reach it again: its worker was
-    /// dropped, and so was everything created with the worker. It should not be run again.
-    pub(crate) fn is_retired(&self) -> bool {
-        self.retired
-    }
-
     /// Run the wait set on the current thread. This will block the execution of
     /// the current thread until the wait set is finished waiting.
     ///
@@ -157,10 +139,6 @@ impl WaitSetRunner {
         loop {
             // TODO(@mxgrey): SmallVec would be better suited here if we are
             // okay with adding that as a dependency.
-            // Look at this before emptying the channels: whatever was sent before the sender was
-            // dropped is then still seen below.
-            let abandoned = Arc::strong_count(&self.in_use) == 1;
-
             let mut new_waitables = Vec::new();
             while let Ok(new_waitable) = self.waitable_receiver.try_recv() {
                 new_waitables.push(new_waitable);
@@ -176,12 +154,6 @@ impl WaitSetRunner {
 
             while let Ok(task) = self.task_receiver.try_recv() {
                 task(&mut *self.payload);
-            }
-
-            if abandoned && self.wait_set.count_in_use() <= 1 {
-                // Only our own guard condition is left in the wait set.
-                self.retired = true;
-                return Ok(());
             }
 
             if conditions.only_next_available_work && !first_spin {

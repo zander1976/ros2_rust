@@ -255,15 +255,6 @@ impl WaitSet {
         c
     }
 
-    /// Count the entities in the wait set whose owner has not been dropped.
-    pub(crate) fn count_in_use(&self) -> usize {
-        self.primitives
-            .values()
-            .flatten()
-            .filter(|waitable| waitable.in_use())
-            .count()
-    }
-
     fn resize_rcl_containers(&mut self) -> Result<(), RclrsError> {
         let count = self.count();
         unsafe {

@@ -285,9 +285,7 @@ struct BasicExecutorChannel {
 
 impl ExecutorChannel for BasicExecutorChannel {
     fn create_worker(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
-        let guard_condition = Arc::clone(&options.guard_condition);
         let runner = WaitSetRunner::new(options);
-        let in_use = runner.in_use();
         let waitable_sender = runner.waitable_sender();
         let payload_task_sender = runner.payload_task_sender();
         let activity_listeners = runner.activity_listeners();
@@ -304,8 +302,6 @@ impl ExecutorChannel for BasicExecutorChannel {
             task_sender: self.task_sender.clone(),
             payload_task_sender,
             activity_listeners,
-            in_use: Some(in_use),
-            guard_condition,
         })
     }
 
@@ -319,18 +315,6 @@ struct BasicWorkerChannel {
     waitable_sender: UnboundedSender<Waitable>,
     payload_task_sender: UnboundedSender<PayloadTask>,
     activity_listeners: Arc<Mutex<Vec<WeakActivityListener>>>,
-    /// Tells the [`WaitSetRunner`] that work can still arrive. Only `None` while dropping.
-    in_use: Option<Arc<()>>,
-    guard_condition: Arc<GuardCondition>,
-}
-
-impl Drop for BasicWorkerChannel {
-    fn drop(&mut self) {
-        // Let go first, then wake the runner up, so that it cannot look too early and then
-        // go back to sleep.
-        self.in_use = None;
-        self.guard_condition.trigger().ok();
-    }
 }
 
 impl WorkerChannel for BasicWorkerChannel {
@@ -448,10 +432,7 @@ async fn manage_workers(
             Either::Left(((finished_worker, _, remaining_workers), new_worker_stream)) => {
                 match finished_worker {
                     Ok((runner, result)) => {
-                        // A retired runner is dropped, and its payload with it.
-                        if !runner.is_retired() {
-                            finished_runners.push(runner);
-                        }
+                        finished_runners.push(runner);
                         if let Err(err) = result {
                             errors.push(err);
                         }
