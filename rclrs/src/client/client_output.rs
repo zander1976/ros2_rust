@@ -46,6 +46,17 @@ pub enum AnyClientOutputSender<Response> {
     WithServiceInfo(Sender<(Response, ServiceInfo)>),
 }
 
+impl<Response> AnyClientOutputSender<Response> {
+    /// True if the promise for this response was dropped, so nobody waits for it any more.
+    pub(super) fn is_canceled(&self) -> bool {
+        match self {
+            Self::ResponseOnly(sender) => sender.is_canceled(),
+            Self::WithId(sender) => sender.is_canceled(),
+            Self::WithServiceInfo(sender) => sender.is_canceled(),
+        }
+    }
+}
+
 impl<Response: Message> AnyClientOutputSender<Response> {
     pub(super) fn send_response(self, response: Response, service_info: rmw_service_info_t) {
         match self {

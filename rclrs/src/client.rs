@@ -83,6 +83,9 @@ where
         let (sender, promise) = Out::create_channel();
         let rmw_message = T::Request::into_rmw_message(request.into_cow());
         let mut sequence_number = -1;
+        // Keep the board locked from before the request is sent until its sender is stored, so
+        // that the response cannot be processed in between.
+        let mut board = self.board.lock().map_err(|_| RclrsError::PoisonedMutex)?;
         unsafe {
             // SAFETY: The client handle ensures the rcl_client is valid and
             // our generic system ensures it has the correct type.
@@ -94,10 +97,7 @@ where
         }
         .ok()?;
 
-        self.board
-            .lock()
-            .map_err(|_| RclrsError::PoisonedMutex)?
-            .new_request(sequence_number, sender);
+        board.new_request(sequence_number, sender);
 
         Ok(promise)
     }
@@ -478,24 +478,24 @@ struct ClientRequestBoard<T>
 where
     T: rosidl_runtime_rs::Service,
 {
-    // This stores all active requests that have not received a response yet
+    // This stores all active requests that have not received a response yet. A request whose
+    // promise was dropped may stay in here until `prune_at` is reached.
     active_requests: HashMap<SequenceNumber, AnyClientOutputSender<T::Response>>,
-    // This holds responses that came in when no active request matched the
-    // sequence number. This could happen if take_response is triggered before
-    // the new_request for the same sequence number. That is extremely unlikely
-    // to ever happen but is theoretically possible on systems that may exhibit
-    // very strange CPU scheduling patterns, so we should account for it.
-    loose_responses: HashMap<SequenceNumber, (T::Response, rmw_service_info_t)>,
+    // Remove the requests that nobody waits for once there are this many. This is always at
+    // least twice the number that remained the last time, so a request costs constant time.
+    prune_at: usize,
 }
 
 impl<T> ClientRequestBoard<T>
 where
     T: rosidl_runtime_rs::Service,
 {
+    const MIN_PRUNE_AT: usize = 16;
+
     fn new() -> Self {
         Self {
             active_requests: Default::default(),
-            loose_responses: Default::default(),
+            prune_at: Self::MIN_PRUNE_AT,
         }
     }
 
@@ -504,13 +504,12 @@ where
         sequence_number: SequenceNumber,
         sender: AnyClientOutputSender<T::Response>,
     ) {
-        if let Some((response, info)) = self.loose_responses.remove(&sequence_number) {
-            // Weirdly the response for this request already arrived, so we'll
-            // send it off immediately.
-            sender.send_response(response, info);
-        } else {
-            self.active_requests.insert(sequence_number, sender);
+        if self.active_requests.len() >= self.prune_at {
+            self.active_requests
+                .retain(|_, sender| !sender.is_canceled());
+            self.prune_at = Self::MIN_PRUNE_AT.max(2 * self.active_requests.len());
         }
+        self.active_requests.insert(sequence_number, sender);
     }
 
     fn execute(&mut self, handle: &Arc<ClientHandle>) -> Result<(), RclrsError> {
@@ -520,11 +519,8 @@ where
                 if let Some(sender) = self.active_requests.remove(&seq) {
                     // The active request is available, so send this response off
                     sender.send_response(response, info);
-                } else {
-                    // Weirdly there isn't an active request for this, so save
-                    // it in the loose responses map.
-                    self.loose_responses.insert(seq, (response, info));
                 }
+                // Otherwise the promise was dropped and the request forgotten.
             }
             Err(err) => {
                 match err {
@@ -609,7 +605,7 @@ unsafe impl Send for rcl_client_t {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::*;
+    use crate::{test_helpers::*, *};
     use ros_env::test_msgs;
 
     #[test]
@@ -637,6 +633,63 @@ mod tests {
 
         assert!(types.contains(&"test_msgs/srv/Empty".to_string()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn requests_that_nobody_waits_for_are_forgotten() -> Result<(), RclrsError> {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("client_requests_{}", line!()))?;
+        // There is no such service, so no request is ever answered.
+        let client = node.create_client::<test_msgs::srv::Empty>("nobody_answers")?;
+        let call = || -> Result<Promise<test_msgs::srv::Empty_Response>, RclrsError> {
+            client.call(test_msgs::srv::Empty_Request::default())
+        };
+        let requests = || client.board.lock().unwrap().active_requests.len();
+
+        for _ in 0..100 {
+            drop(call()?);
+        }
+        assert!(requests() <= 16, "{} requests are remembered", requests());
+
+        // The requests that someone still waits for are all kept.
+        let promises = (0..50).map(|_| call()).collect::<Result<Vec<_>, _>>()?;
+        for _ in 0..100 {
+            drop(call()?);
+        }
+        assert!(requests() >= 50);
+        drop(promises);
+        Ok(())
+    }
+
+    #[test]
+    fn a_response_after_its_promise_was_dropped_is_ignored() -> Result<(), RclrsError> {
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("client_requests_{}", line!()))?;
+        let name = "answers_when_nobody_waits";
+        let _service = node.create_service::<test_msgs::srv::Empty, _>(
+            name,
+            |_: test_msgs::srv::Empty_Request| test_msgs::srv::Empty_Response::default(),
+        )?;
+        let client = node.create_client::<test_msgs::srv::Empty>(name)?;
+        let spin = || SpinOptions::default().timeout(std::time::Duration::from_secs(10));
+        executor.spin(spin().until_promise_resolved(client.notify_on_service_ready()));
+
+        for _ in 0..50 {
+            let promise: Promise<test_msgs::srv::Empty_Response> =
+                client.call(test_msgs::srv::Empty_Request::default())?;
+            drop(promise);
+        }
+        // A later request is still answered, after all of those.
+        let promise: Promise<test_msgs::srv::Empty_Response> =
+            client.call(test_msgs::srv::Empty_Request::default())?;
+        let (sender, done) = futures::channel::oneshot::channel();
+        let _task = node.commands().run(async move {
+            promise.await.unwrap();
+            sender.send(()).ok();
+        });
+        executor.spin(spin().until_promise_resolved(done));
+        assert!(client.board.lock().unwrap().active_requests.is_empty());
         Ok(())
     }
 }
