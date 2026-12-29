@@ -763,7 +763,13 @@ mod tests {
         msg::Empty as EmptyMsg,
         srv::{Empty as EmptySrv, Empty_Request, Empty_Response},
     };
-    use std::time::Duration;
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
     #[derive(Default, Clone, Copy, Debug)]
     struct TestPayload {
@@ -833,5 +839,117 @@ mod tests {
         let payload = promise.try_recv().unwrap().unwrap();
         assert_eq!(payload.subscription_count, 1);
         assert_eq!(payload.service_count, 1);
+    }
+
+    /// Spin on another thread until the returned function is called.
+    fn spin_in_background(mut executor: Executor) -> impl FnOnce() -> Executor {
+        let commands = Arc::clone(executor.commands());
+        let thread = std::thread::spawn(move || {
+            executor.spin(SpinOptions::default());
+            executor
+        });
+        move || {
+            commands.halt_spinning();
+            thread.join().unwrap()
+        }
+    }
+
+    /// Wait up to five seconds for the condition.
+    fn becomes(mut condition: impl FnMut() -> bool) -> bool {
+        for _ in 0..500 {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn a_dropped_worker_ends_its_thread_and_drops_its_payload() -> Result<(), RclrsError> {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("dropped_worker_{}", line!()))?;
+        let stop = spin_in_background(executor);
+
+        // The payload lives in the runner, which lives on the worker's thread.
+        let payload = Arc::new(());
+        let alive = Arc::downgrade(&payload);
+        let worker = node.create_worker::<Arc<()>>(payload);
+        let subscription = worker.create_subscription::<EmptyMsg, _>(
+            "dropped_worker_topic",
+            |_: &mut Arc<()>, _: EmptyMsg| {},
+        )?;
+        // The worker is running.
+        futures::executor::block_on(worker.run(|_| ())).unwrap();
+
+        // Something made with the worker is still in use, so the worker is needed.
+        drop(worker);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive.upgrade().is_some());
+
+        drop(subscription);
+        assert!(becomes(|| alive.upgrade().is_none()));
+
+        // The executor still spins, and new workers still work.
+        let worker = node.create_worker::<u32>(4);
+        assert_eq!(
+            futures::executor::block_on(worker.run(|payload| *payload + 1)),
+            Ok(5)
+        );
+        stop();
+        Ok(())
+    }
+
+    #[test]
+    fn a_timer_keeps_its_dropped_worker_running() -> Result<(), RclrsError> {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("dropped_worker_{}", line!()))?;
+        let stop = spin_in_background(executor);
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let worker = node.create_worker::<()>(());
+        let timer =
+            worker.create_timer_repeating(Duration::from_millis(1), move |_: &mut ()| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })?;
+        drop(worker);
+        assert!(becomes(|| count.load(Ordering::Relaxed) > 20));
+        drop(timer);
+        stop();
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_given_to_a_worker_just_before_it_is_dropped_still_runs() -> Result<(), RclrsError> {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("dropped_worker_{}", line!()))?;
+        let stop = spin_in_background(executor);
+        for i in 0..200 {
+            let worker = node.create_worker::<u32>(i);
+            let promise = worker.run(|payload| *payload);
+            drop(worker);
+            assert_eq!(futures::executor::block_on(promise), Ok(i));
+        }
+        stop();
+        Ok(())
+    }
+
+    #[test]
+    fn a_worker_dropped_between_two_spins_does_not_come_back() -> Result<(), RclrsError> {
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("dropped_worker_{}", line!()))?;
+        let payload = Arc::new(());
+        let alive = Arc::downgrade(&payload);
+        let worker = node.create_worker::<Arc<()>>(payload);
+        let spin = SpinOptions::default().timeout(Duration::from_millis(50));
+        executor.spin(spin);
+        assert!(alive.upgrade().is_some());
+
+        drop(worker);
+        let spin = SpinOptions::default().timeout(Duration::from_millis(500));
+        executor.spin(spin);
+        assert!(alive.upgrade().is_none());
+        Ok(())
     }
 }
